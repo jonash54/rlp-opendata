@@ -371,7 +371,7 @@ def einstellung_einzeln(an, W, H, gier, naehe=1.2, ziel=None, zoom=2.6, drehung=
         dist = d0 * (1 + 0.05 * math.cos(p)) * zoom ** -s
         anteil = (1 - zoom ** -s) / (1 - 1 / zoom) if zoom > 1 else s       # Ziel wandert gleichmäßig ins Bild
         kam = lambda w, h: Kamera(start + (ende - start) * anteil, gier + 11 * math.sin(p) + drehung * s,
-                                  nick + 3 * math.cos(p) + (6 if hoch else 13) * s, dist, w, h)
+                                  nick + 3 * math.cos(p), dist, w, h)
         return [(an, 0.0, 0.0, 1.0, front_schleife(t, (0.005, 0.36), (0.77, 0.998)))], kam
     return zeit
 
@@ -449,7 +449,7 @@ def main() -> None:
     ap.add_argument("--ziel", type=float, nargs=2, metavar=("X", "Y"),
                     help="Punkt, an den die Kamera ab Sekunde 8 heranfährt (Länge Breite oder EPSG:25832)")
     ap.add_argument("--zoom", type=float, default=2.6, help="Vergrößerung am Ziel")
-    ap.add_argument("--drehung", type=float, default=60.0, help="Grad, die sich die Kamera beim Heranfahren weiterdreht")
+    ap.add_argument("--drehung", type=float, default=60.0, help="Schwenk beim Heranfahren in Grad (negativ = Kamera wandert nach rechts)")
     ap.add_argument("--ss", type=int, help="Überabtastung (Standard 2, Vorschau 1)")
     a = ap.parse_args()
     AUSGABE.mkdir(exist_ok=True)
