@@ -29,9 +29,11 @@ SZENEN = Path(__file__).resolve().parent / "szenen"
 SONNE_AZ, SONNE_H = 300.0, 20.0             # Grad: aus Westnordwest, flach
 SONNE = np.array([1.00, 0.74, 0.46], "f4") * 2.7
 HIMMEL = np.array([0.34, 0.45, 0.66], "f4") * 0.62
-RELIEF = np.array([0.46, 0.445, 0.42], "f4")   # neutrale DGM-Schummerung, die Wärme kommt vom Licht
+RELIEF = np.array([0.37, 0.36, 0.345], "f4")   # neutrale DGM-Schummerung, die Wärme kommt vom Licht
 UEBERHOEHUNG = 1.5                          # nur Gelände, nicht die Bäume
 MAX_PUNKTE = 7_000_000
+DGM_RES = 0.20                              # m, Gelände direkt aus den Bodenpunkten der LAZ
+MAX_GITTER = 4000                           # ab 800 m Kante wird das Gitter gröber
 
 
 @njit(fastmath=True, cache=True)
@@ -151,7 +153,7 @@ def baue(anlage: dict, neu: bool = False) -> Path:
         return ziel
     t0 = time.time()
     kante = anlage["kante"]
-    res = max(0.25, kante / 2400)
+    res = max(DGM_RES, kante / MAX_GITTER)
     n = int(round(kante / res))
     res = kante / n
     x, y, z, kl = punkte(anlage)
@@ -172,8 +174,8 @@ def baue(anlage: dict, neu: bool = False) -> Path:
         dgm = ndi.gaussian_filter(np.where(da, summe / np.maximum(anz, 1), 0)[tuple(i)], 1.0 / res)
     d = np.where(da, summe / np.maximum(anz, 1) - dgm, 0)
     d[np.abs(d) > 2] = 0
-    gew = ndi.gaussian_filter(anz.clip(0, 3), 0.35 / res)
-    weit = ndi.gaussian_filter(d * anz.clip(0, 3), 0.35 / res) / np.maximum(gew, 1e-3)
+    gew = ndi.gaussian_filter(anz.clip(0, 3), 0.22 / res)
+    weit = ndi.gaussian_filter(d * anz.clip(0, 3), 0.22 / res) / np.maximum(gew, 1e-3)
     boden = (dgm + weit * np.clip(gew * 4, 0, 1)).astype("f4")
     null = float(np.median(boden))
 
@@ -262,7 +264,7 @@ def baue(anlage: dict, neu: bool = False) -> Path:
              poly=np.asarray((anlage["poly"] if anlage["poly"].geom_type == "Polygon" else
                               max(anlage["poly"].geoms, key=lambda g: g.area)).exterior.coords)[:, :2]
              - [anlage["x"], anlage["y"]])
-    print(f"  -> {ziel.name}: Gitter {n}² à {res:.2f} m, {len(x) / 1e6:.1f} Mio Baumpunkte, {time.time() - t0:.0f} s")
+    print(f"  -> {ziel.name}: DGM {n}² à {res:.2f} m ({da.mean():.0%} der Zellen mit eigenem Bodenpunkt), {len(x) / 1e6:.1f} Mio Baumpunkte, {time.time() - t0:.0f} s")
     return ziel
 
 

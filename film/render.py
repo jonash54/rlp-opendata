@@ -18,7 +18,7 @@ import numpy as np
 from numba import njit, prange, set_num_threads
 from PIL import Image, ImageDraw, ImageFont
 
-from daten import lade_anlagen
+from daten import lade_anlagen, rlp_dl
 from szene import SZENEN
 
 AUSGABE = Path(__file__).resolve().parent / "ausgabe"
@@ -258,6 +258,12 @@ class Anlage:
             z, k, w = (0.25 * (q[:n:2, :n:2] + q[1:n:2, :n:2] + q[:n:2, 1:n:2] + q[1:n:2, 1:n:2]) for q in (z, k, w))
         self.stufe = min(stufe, len(self.mips) - 1)
         self.zm = float(np.median(d["z"]))
+        self.z0 = d["z"]
+
+    def hoehe(self, x, y):
+        n = len(self.z0)
+        i, j = (min(n - 1, max(0, int((v + self.h) / self.kante * n))) for v in (y, x))
+        return float(self.z0[i, j])
 
 
 LUT = ((np.arange(256) / 255.0) ** 2 * 4).astype("f4")
@@ -347,16 +353,26 @@ def abstand(kante, W, H, fuell, nick):
     return max(b * f / (W * fuell), b * math.sin(math.radians(nick)) * f / (H * fuell))
 
 
-def einstellung_einzeln(an, W, H, gier, naehe=1.2):
+def einstellung_einzeln(an, W, H, gier, naehe=1.2, ziel=None, zoom=2.6, drehung=60.0, sekunden=20.0):
+    """Enthüllen, ab Sekunde 8 weiterdrehen und an das Ziel heranfahren, zurück, zuwachsen."""
     hoch = H > W
     nick = 50.0 if hoch else 36.0
     d0 = abstand(an.kante, W, H, (1.75 if hoch else 1.0) * naehe, nick)
+    start = np.array([0, 0, an.zm - 0.02 * an.kante])
+    ende = start if ziel is None else np.array([*ziel, an.hoehe(*ziel)])
+    if ziel is None:
+        zoom, drehung = 1.0, 0.0
+    a = min(0.5, 8.0 / sekunden)
 
     def zeit(t):
         p = 2 * math.pi * t
-        kam = lambda w, h: Kamera((0, 0, an.zm - 0.02 * an.kante), gier + 11 * math.sin(p), nick + 3 * math.cos(p),
-                                  d0 * (1 + 0.05 * math.cos(p)), w, h)
-        return [(an, 0.0, 0.0, 1.0, front_schleife(t))], kam
+        # beide Rampen überlappen nicht, dazwischen ruht der Blick kurz auf dem Ziel
+        s = float(sanft((t - a) / 0.23) - sanft((t - a - 0.29) / 0.23))
+        dist = d0 * (1 + 0.05 * math.cos(p)) * zoom ** -s
+        anteil = (1 - zoom ** -s) / (1 - 1 / zoom) if zoom > 1 else s       # Ziel wandert gleichmäßig ins Bild
+        kam = lambda w, h: Kamera(start + (ende - start) * anteil, gier + 11 * math.sin(p) + drehung * s,
+                                  nick + 3 * math.cos(p) + (6 if hoch else 13) * s, dist, w, h)
+        return [(an, 0.0, 0.0, 1.0, front_schleife(t, (0.005, 0.36), (0.77, 0.998)))], kam
     return zeit
 
 
@@ -425,11 +441,15 @@ def main() -> None:
     ap.add_argument("--modus", choices=["einzeln", "raster"], default="einzeln")
     ap.add_argument("--anlage", type=int, default=1, help="Nummer der Anlage in der GeoJSON (ab 1)")
     ap.add_argument("--format", choices=["quer", "hochkant", "beide"], default="quer")
-    ap.add_argument("--sekunden", type=float, help="Länge des Loops (12 einzeln, 20 raster)")
+    ap.add_argument("--sekunden", type=float, help="Länge des Loops (Standard 20)")
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--zeit", type=float, default=0.28, help="Standbild: Stelle im Loop 0..1")
     ap.add_argument("--gier", type=float, default=0.0, help="Blickrichtung in Grad (0 = nach Norden)")
     ap.add_argument("--naehe", type=float, default=1.2, help="größer = näher dran")
+    ap.add_argument("--ziel", type=float, nargs=2, metavar=("X", "Y"),
+                    help="Punkt, an den die Kamera ab Sekunde 8 heranfährt (Länge Breite oder EPSG:25832)")
+    ap.add_argument("--zoom", type=float, default=2.6, help="Vergrößerung am Ziel")
+    ap.add_argument("--drehung", type=float, default=60.0, help="Grad, die sich die Kamera beim Heranfahren weiterdreht")
     ap.add_argument("--ss", type=int, help="Überabtastung (Standard 2, Vorschau 1)")
     a = ap.parse_args()
     AUSGABE.mkdir(exist_ok=True)
@@ -443,13 +463,19 @@ def main() -> None:
         klein = 1 if len(liste) > 4 else 0
         anl = [Anlage(x["slug"], None if i == 0 else 2_500_000, 0 if i == 0 else klein) for i, x in enumerate(liste)]
         stamm = "raster"
-    sek = a.sekunden or (12 if a.modus == "einzeln" else 20)
+    sek = a.sekunden or 20.0
+    ziel = None
+    if a.ziel and a.modus == "einzeln":
+        x, y = a.ziel if a.ziel[0] > 180 else rlp_dl.lonlat_to_utm32(*a.ziel)
+        ziel = (x - liste[0]["x"], y - liste[0]["y"])
+        if max(map(abs, ziel)) > anl[0].h:
+            raise SystemExit("--ziel liegt außerhalb des Ausschnitts")
     for fmt in (FORMATE if a.format == "beide" else [a.format]):
         W, H = FORMATE[fmt]
         ss, fps = a.ss or 2, a.fps
         if a.was == "vorschau":
             W, H, ss, fps = W // 3 // 2 * 2, H // 3 // 2 * 2, a.ss or 2, 15
-        reg = (einstellung_einzeln(anl[0], W, H, a.gier, a.naehe) if a.modus == "einzeln"
+        reg = (einstellung_einzeln(anl[0], W, H, a.gier, a.naehe, ziel, a.zoom, a.drehung, sek) if a.modus == "einzeln"
                else einstellung_raster(anl, W, H, a.gier, a.naehe))
         m = Maler(W, H, ss, a.gier)
 
