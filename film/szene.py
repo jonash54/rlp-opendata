@@ -183,13 +183,22 @@ def baue(anlage: dict, neu: bool = False) -> Path:
     x, y, hag, ix, iy = x[v], y[v], hag[v], ix[v], iy[v]
     krone = np.zeros((n, n), "f4")
     np.maximum.at(krone, (iy, ix), hag)
-    krone = ndi.grey_closing(krone, size=int(1.5 / res) | 1)
+    krone = ndi.grey_closing(krone, size=int(1.0 / res) | 1)
+    # Leitungen und Masten: dünner als 2 m und hoch über der Umgebung -> weder Punkte noch Schatten
+    fest = ndi.grey_opening(krone, size=int(2.2 / res) | 1)
+    umfeld = ndi.percentile_filter(krone[::4, ::4], 60, size=int(12 / res / 4) | 1)
+    umfeld = ndi.zoom(umfeld, n / len(umfeld), order=1, grid_mode=True, mode="nearest")
+    draht = (krone - fest > 4) & (umfeld < 2)
+    draht = ndi.binary_dilation(draht, iterations=int(0.75 / res))
+    krone = np.where(draht, fest, krone)
+    v = ~(draht[iy, ix] & (hag > fest[iy, ix] + 1.5))
+    x, y, hag, ix, iy = x[v], y[v], hag[v], ix[v], iy[v]
 
     zb = (boden - null) * UEBERHOEHUNG
     dom = zb + krone
     az, el = math.radians(SONNE_AZ), math.radians(SONNE_H)
     sx, sy = math.sin(az), math.cos(az)
-    stufen = (-5, -2.5, 0, 2.5, 5)                    # Sonnenscheibe -> weiche Schattenkanten
+    stufen = np.linspace(-5, 5, 21)                   # Sonnenscheibe -> weiche Schattenkanten ohne Stufen
     # Streiflicht soll Wall und Graben zeigen, nicht den Hang: fürs Licht das Großrelief dämpfen
     gross = ndi.zoom(ndi.gaussian_filter(zb[::8, ::8], 22 / res / 8), n / len(zb[::8]), order=1,
                      grid_mode=True, mode="nearest")
@@ -206,7 +215,7 @@ def baue(anlage: dict, neu: bool = False) -> Path:
         return s / len(stufen)
 
     sonne_kahl = frei(zl, zl)
-    sonne_wald = frei(dom, zb)
+    sonne_wald = ndi.gaussian_filter(frei(dom, zb), 0.7 / res)
     ao = 0.5 * himmel(zb, res, 60.0) + 0.5 * himmel(zl, res, 6.0) ** 2
     mulde = ndi.gaussian_filter(zb, 1.2 / res) - zb          # >0 im Graben, <0 auf dem Wall
     ton = np.clip(1 - 0.35 * mulde, 0.72, 1.22)
@@ -220,10 +229,10 @@ def baue(anlage: dict, neu: bool = False) -> Path:
     grau = dop.mean(-1, keepdims=True)
     feld = (0.55 * dop + 0.45 * grau * RELIEF / RELIEF.mean()) * 1.6
     alb_k = (RELIEF * (1 - 0.35 * offen) + feld * 0.35 * offen) * ton[..., None]
-    alb_w = np.array([0.20, 0.17, 0.11], "f4") * (1 - offen) + dop * 1.6 * offen
+    alb_w = np.array([0.24, 0.22, 0.13], "f4") * (1 - offen) + dop * 1.6 * offen
     kahl = alb_k * (SONNE * (ndl * sonne_kahl)[..., None] + HIMMEL * ao[..., None])
-    wald = alb_w * (SONNE * (ndl * sonne_wald)[..., None]
-                    + HIMMEL * (ao * (0.35 + 0.65 * offen[..., 0]))[..., None])
+    wald = alb_w * (SONNE * (ndl * sonne_wald * (0.35 + 0.65 * offen[..., 0]))[..., None]
+                    + HIMMEL * (ao * (0.60 + 0.40 * offen[..., 0]))[..., None])
 
     # Punkte: gemischt (jede Teilmenge ist gleichverteilt), Licht aus Schattenhöhe und Kronentiefe
     rng = np.random.default_rng(7)
@@ -244,7 +253,7 @@ def baue(anlage: dict, neu: bool = False) -> Path:
     gruen = np.array([0.085, 0.105, 0.045], "f4")
     pa = (0.5 * pdop / np.maximum(ph, 1e-3) * ph.mean() + 0.5 * pdop) * 0.75 + gruen * 0.45
     pa = pa * (0.8 + 0.4 * rng.random((len(x), 1), "f4"))
-    pc = pa * (SONNE * 1.25 * licht[:, None] + HIMMEL * 1.7 * (0.12 + 0.88 * tiefe[:, None] ** 1.5))
+    pc = pa * (SONNE * 2.0 * licht[:, None] + HIMMEL * 2.6 * (0.14 + 0.88 * tiefe[:, None] ** 1.5))
 
     np.savez(ziel, name=anlage["name"], kante=np.float32(kante), z=zb.astype("f4"),
              kahl=kahl.astype("f4"), wald=wald.astype("f4"),

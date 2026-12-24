@@ -26,7 +26,7 @@ QUELLE = "© GeoBasis-DE / LVermGeo RLP 2026, dl-de/by-2-0 (Daten bearbeitet)"
 FORMATE = {"quer": (1920, 1080), "hochkant": (1080, 1920)}
 GRUND = np.array([0.010, 0.011, 0.013], "f4")
 
-FRONT_AZ = 62.0      # Laufrichtung der Front (Grad)
+FRONT_AZ = 68.0      # Laufrichtung der Front, Grad gegen die Blickrichtung (90 = von links nach rechts)
 FRONT_WEICH = 0.20   # Breite des Übergangs, Anteil der halben Kante
 FOV = 28.0
 
@@ -150,7 +150,7 @@ def gelaende(img, zbuf, z, zmax, kahl, wald, h, ox, oy, sk, cam, R, f, front, fx
 
 
 @njit(parallel=True, fastmath=True, cache=True)
-def projiziere(px, py, pz, m, h, ox, oy, sk, cam, R, f, W, H, front, fx, fy, weich, radius, sx, sy, sz, sr):
+def projiziere(px, py, pz, m, h, ox, oy, sk, cam, R, f, W, H, front, fx, fy, weich, radius, sx, sy, sz, sr, sg):
     for k in prange(m):
         sr[k] = 0.0
         x, y, z = px[k], py[k], pz[k]
@@ -174,11 +174,12 @@ def projiziere(px, py, pz, m, h, ox, oy, sk, cam, R, f, W, H, front, fx, fy, wei
         sx[k] = W / 2 + f * (R[0, 0] * X + R[0, 1] * Y + R[0, 2] * Z) / t
         sy[k] = H / 2 - f * (R[1, 0] * X + R[1, 1] * Y + R[1, 2] * Z) / t
         sz[k] = t
+        sg[k] = 1 - a
         sr[k] = max(0.5, f * radius * sk * (0.7 + 0.6 * q) / t) * math.sqrt(a)
 
 
 @njit(parallel=True, fastmath=True, cache=True)
-def tupfe(img, zbuf, sx, sy, sz, sr, pc, m, lut, baender):
+def tupfe(img, zbuf, sx, sy, sz, sr, sg, pc, m, lut, baender):
     H, W = zbuf.shape
     for b in prange(baender):
         y0, y1 = H * b // baender, H * (b + 1) // baender
@@ -193,15 +194,20 @@ def tupfe(img, zbuf, sx, sy, sz, sr, pc, m, lut, baender):
             if cx + r < 0 or cx - r >= W:
                 continue
             r2 = max(r * r, 0.3)
+            # im Saum löst sich auch der Schatten im Kroneninneren auf, sonst bleiben schwarze Krümel
+            g = sg[k]
+            c0 = max(lut[pc[k, 0]], 0.17 * g)
+            c1 = max(lut[pc[k, 1]], 0.19 * g)
+            c2 = max(lut[pc[k, 2]], 0.11 * g)
             for i in range(max(y0, int(cy - r)), min(y1, int(cy + r) + 1)):
                 for j in range(max(0, int(cx - r)), min(W, int(cx + r) + 1)):
                     d = (i + 0.5 - cy) ** 2 + (j + 0.5 - cx) ** 2
                     if d <= r2 and t < zbuf[i, j]:
                         zbuf[i, j] = t
                         s = 1.0 - 0.28 * d / r2
-                        img[i, j, 0] = lut[pc[k, 0]] * s
-                        img[i, j, 1] = lut[pc[k, 1]] * s
-                        img[i, j, 2] = lut[pc[k, 2]] * s
+                        img[i, j, 0] = c0 * s
+                        img[i, j, 1] = c1 * s
+                        img[i, j, 2] = c2 * s
 
 
 @njit(parallel=True, fastmath=True, cache=True)
@@ -273,18 +279,19 @@ class Kamera:
 
 
 class Maler:
-    def __init__(self, W, H, ss):
+    def __init__(self, W, H, ss, gier=0.0):
+        self.front_az = gier + FRONT_AZ
         self.W, self.H, self.ss = W, H, ss
         self.img = np.empty((H * ss, W * ss, 3), "f4")
         self.z = np.empty((H * ss, W * ss), "f4")
-        self.puffer = [np.empty(0, "f4")] * 4
+        self.puffer = [np.empty(0, "f4")] * 5
 
     def bild(self, teile, kam: Kamera, seed=0):
         """teile: [(Anlage, ox, oy, massstab, front)]"""
         W, H = self.W * self.ss, self.H * self.ss
         self.img[:] = GRUND
         self.z[:] = np.inf
-        fa = math.radians(FRONT_AZ)
+        fa = math.radians(self.front_az)
         fx, fy = math.sin(fa), math.cos(fa)
         for an, ox, oy, sk, front in teile:
             h = an.h
@@ -313,7 +320,7 @@ class Maler:
             if m == 0 or front > 1.5:
                 continue
             if len(self.puffer[0]) < m:
-                self.puffer = [np.empty(m, "f4") for _ in range(4)]
+                self.puffer = [np.empty(m, "f4") for _ in range(5)]
             dichte = m / (2 * h) ** 2
             rad = min(1.6, max(0.16, 0.75 / math.sqrt(dichte)))
             s = self.puffer
@@ -324,12 +331,13 @@ class Maler:
 
 
 # --- Regie -----------------------------------------------------------------------
-# front: -1.6 = alles Wald, +1.6 = alles kahl
-def front_schleife(t, auf=(0.10, 0.45), zu=(0.76, 0.98)):
+# front: -1.55 = alles Wald, +1.55 = alles kahl
+def front_schleife(t, auf=(0.01, 0.52), zu=(0.70, 0.995)):
     """t 0..1 -> Frontlage. Enthüllen, stehen lassen, von derselben Seite her zuwachsen."""
-    if t < zu[0]:
-        return -1.6 + 3.2 * float(sanft((t - auf[0]) / (auf[1] - auf[0])))
-    return 1.6 - 3.2 * float(sanft((t - zu[0]) / (zu[1] - zu[0])))
+    def lauf(a, b):                                            # fast gleichmäßig, nur an den Enden weich
+        x = min(1.0, max(0.0, (t - a) / (b - a)))
+        return 0.6 * x + 0.4 * x * x * (3 - 2 * x)
+    return 1.55 * (2 * lauf(*auf) - 1) if t < zu[0] else 1.55 * (1 - 2 * lauf(*zu))
 
 
 def abstand(kante, W, H, fuell, nick):
@@ -339,10 +347,10 @@ def abstand(kante, W, H, fuell, nick):
     return max(b * f / (W * fuell), b * math.sin(math.radians(nick)) * f / (H * fuell))
 
 
-def einstellung_einzeln(an, W, H, gier):
+def einstellung_einzeln(an, W, H, gier, naehe=1.2):
     hoch = H > W
     nick = 50.0 if hoch else 36.0
-    d0 = abstand(an.kante, W, H, 1.75 if hoch else 1.0, nick)
+    d0 = abstand(an.kante, W, H, (1.75 if hoch else 1.0) * naehe, nick)
 
     def zeit(t):
         p = 2 * math.pi * t
@@ -352,7 +360,7 @@ def einstellung_einzeln(an, W, H, gier):
     return zeit
 
 
-def einstellung_raster(anl, W, H, gier):
+def einstellung_raster(anl, W, H, gier, naehe=1.2):
     """Beginnt bei der ersten Anlage, fährt zurück auf alle, kehrt zurück."""
     n = len(anl)
     hoch = H > W
@@ -378,7 +386,7 @@ def einstellung_raster(anl, W, H, gier):
         lage.append(((s - (in_zeile - 1) / 2) * LUECKE, ((ze - 1) / 2 - r) * LUECKE))
     d_abst = [math.hypot(x - lage[0][0], y - lage[0][1]) for x, y in lage]
     dm = max(d_abst) or 1
-    d0 = abstand(TEIL, W, H, 1.75 if hoch else 1.0, n0)
+    d0 = abstand(TEIL, W, H, (1.75 if hoch else 1.0) * naehe, n0)
 
     def zeit(t):
         s = float(sanft((t - 0.24) / 0.30) - sanft((t - 0.80) / 0.20))
@@ -405,7 +413,8 @@ def beschrifte(rgb):
         fo = ImageFont.load_default(g)
     d = ImageDraw.Draw(im)
     b = d.textlength(QUELLE, font=fo)
-    d.text((im.width - b - g * 1.5, im.height - g * 2.6), QUELLE, font=fo, fill=(150, 146, 138))
+    d.text((im.width - b - g * 1.5, im.height - g * 2.6), QUELLE, font=fo, fill=(205, 201, 192),
+           stroke_width=max(1, g // 8), stroke_fill=(16, 17, 19))
     return np.asarray(im)
 
 
@@ -420,6 +429,7 @@ def main() -> None:
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--zeit", type=float, default=0.28, help="Standbild: Stelle im Loop 0..1")
     ap.add_argument("--gier", type=float, default=0.0, help="Blickrichtung in Grad (0 = nach Norden)")
+    ap.add_argument("--naehe", type=float, default=1.2, help="größer = näher dran")
     ap.add_argument("--ss", type=int, help="Überabtastung (Standard 2, Vorschau 1)")
     a = ap.parse_args()
     AUSGABE.mkdir(exist_ok=True)
@@ -439,9 +449,9 @@ def main() -> None:
         ss, fps = a.ss or 2, a.fps
         if a.was == "vorschau":
             W, H, ss, fps = W // 3 // 2 * 2, H // 3 // 2 * 2, a.ss or 2, 15
-        reg = (einstellung_einzeln(anl[0], W, H, a.gier) if a.modus == "einzeln"
-               else einstellung_raster(anl, W, H, a.gier))
-        m = Maler(W, H, ss)
+        reg = (einstellung_einzeln(anl[0], W, H, a.gier, a.naehe) if a.modus == "einzeln"
+               else einstellung_raster(anl, W, H, a.gier, a.naehe))
+        m = Maler(W, H, ss, a.gier)
 
         def bild(t, i=0):
             teile, kam = reg(t)
