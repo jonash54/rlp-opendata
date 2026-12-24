@@ -1,0 +1,3 @@
+{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::25832"}},
+"features":[{"type":"Feature","properties":{"name":"Test Ringwall Pfaelzerwald"},
+"geometry":{"type":"Polygon","coordinates":[[[431140,5454530],[431200,5454650],[431300,5454670],[431400,5454620],[431430,5454520],[431370,5454390],[431270,5454330],[431180,5454400],[431140,5454530]]]}}]}
